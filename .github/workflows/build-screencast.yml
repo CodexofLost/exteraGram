@@ -112,22 +112,9 @@ jobs:
           if missing:
               raise SystemExit(f"Missing required GitHub Secrets: {', '.join(missing)}")
 
-          def esc(val: str) -> str:
-              return val.replace("\\", "\\\\")
-
           app_id = os.environ["TELEGRAM_APP_ID"].strip()
           app_hash = os.environ["TELEGRAM_APP_HASH"].strip().strip('"')
           maps_api = os.environ["MAPS_V2_API"].strip()
-
-          api_keys_lines = [
-              f"APP_ID = {app_id}",
-              f'APP_HASH = "{app_hash}"',
-              f"MAPS_V2_API = {esc(maps_api)}",
-              f"SIGNING_KEY_STORE_PASSWORD = {esc(os.environ['SIGNING_KEY_STORE_PASSWORD'])}",
-              f"SIGNING_KEY_ALIAS = {esc(os.environ['SIGNING_KEY_ALIAS'])}",
-              f"SIGNING_KEY_PASSWORD = {esc(os.environ['SIGNING_KEY_PASSWORD'])}",
-          ]
-          Path("API_KEYS").write_text("\n".join(api_keys_lines) + "\n", encoding="utf-8")
 
           keystore_bytes = base64.b64decode(os.environ["SIGNING_KEYSTORE_BASE64"])
           keystore_path = Path("TMessagesProj/config/exteraGram.jks")
@@ -140,8 +127,51 @@ jobs:
           if pkg != "com.exteragram.messenger":
               raise SystemExit(f"Unexpected google-services.json package_name: {pkg}")
           Path("TMessagesProj/google-services.json").write_bytes(gs_bytes)
-          print(f"Hydrated API_KEYS, keystore ({len(keystore_bytes)} bytes), and google-services.json ({pkg})")
+          print(f"Hydrated keystore ({len(keystore_bytes)} bytes) and google-services.json ({pkg})")
           PYEOF
+          cat << 'JAVAEOF' > /tmp/HydrateApiKeys.java
+          import java.io.*;
+          import java.security.*;
+          import java.util.*;
+
+          public class HydrateApiKeys {
+              public static void main(String[] args) throws Exception {
+                  Properties out = new Properties();
+                  out.setProperty("APP_ID", System.getenv("TELEGRAM_APP_ID").trim());
+                  String hash = System.getenv("TELEGRAM_APP_HASH").trim().replace("\"", "");
+                  out.setProperty("APP_HASH", "\"" + hash + "\"");
+                  out.setProperty("MAPS_V2_API", System.getenv("MAPS_V2_API").trim());
+                  out.setProperty("SIGNING_KEY_STORE_PASSWORD", System.getenv("SIGNING_KEY_STORE_PASSWORD"));
+                  out.setProperty("SIGNING_KEY_ALIAS", System.getenv("SIGNING_KEY_ALIAS"));
+                  out.setProperty("SIGNING_KEY_PASSWORD", System.getenv("SIGNING_KEY_PASSWORD"));
+
+                  File apiKeys = new File("API_KEYS");
+                  try (FileOutputStream fos = new FileOutputStream(apiKeys)) {
+                      out.store(fos, null);
+                  }
+
+                  Properties loaded = new Properties();
+                  try (FileInputStream fis = new FileInputStream(apiKeys)) {
+                      loaded.load(fis);
+                  }
+                  File jks = new File("TMessagesProj/config/exteraGram.jks");
+                  KeyStore ks = KeyStore.getInstance(
+                          jks,
+                          loaded.getProperty("SIGNING_KEY_STORE_PASSWORD").toCharArray()
+                  );
+                  Key key = ks.getKey(
+                          loaded.getProperty("SIGNING_KEY_ALIAS"),
+                          loaded.getProperty("SIGNING_KEY_PASSWORD").toCharArray()
+                  );
+                  if (key == null) {
+                      throw new IllegalStateException("Key alias not found in keystore");
+                  }
+                  System.out.println("Verified API_KEYS and keystore signing credentials (" + key.getAlgorithm() + ")");
+              }
+          }
+          JAVAEOF
+          java /tmp/HydrateApiKeys.java
+          rm -f /tmp/HydrateApiKeys.java
 
       - name: Apply ScreenCast overlay when hide_app_from_launcher is enabled
         run: |
