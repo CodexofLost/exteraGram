@@ -222,10 +222,17 @@ jobs:
           if-no-files-found: error
 
   bundle:
-    name: Bundle APKs
+    name: Bundle APKs & Draft Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - name: Checkout gradle.properties for version metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download release APKs
         if: ${{ inputs.build_type == 'release' || inputs.build_type == 'both' }}
         uses: actions/download-artifact@v4
@@ -257,3 +264,85 @@ jobs:
           name: ${{ inputs.hide_app_from_launcher && 'screencast-debug-apks' || 'exteragram-debug-apks' }}
           path: bundle/debug/*.apk
           if-no-files-found: error
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HIDE_APP: ${{ inputs.hide_app_from_launcher }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          mkdir -p release_assets
+          if [ -d bundle/release ]; then
+            for f in bundle/release/*.apk; do
+              [ -e "$f" ] || continue
+              base="$(basename "$f" .apk)"
+              cp "$f" "release_assets/${base}-release.apk"
+            done
+          fi
+          if [ -d bundle/debug ]; then
+            for f in bundle/debug/*.apk; do
+              [ -e "$f" ] || continue
+              base="$(basename "$f" .apk)"
+              cp "$f" "release_assets/${base}-debug.apk"
+            done
+          fi
+
+          APP_VERSION_NAME=$(awk -F= '/^APP_VERSION_NAME=/{print $2}' gradle.properties | tr -d '\r')
+          APP_VERSION_CODE=$(awk -F= '/^APP_VERSION_CODE=/{print $2}' gradle.properties | tr -d '\r')
+          FULL_VC=$((APP_VERSION_CODE * 10 + 9))
+          MODE_SLUG=$([ "$HIDE_APP" = "true" ] && echo "screencast" || echo "stock")
+          MODE_TITLE=$([ "$HIDE_APP" = "true" ] && echo "ScreenCast" || echo "exteraGram")
+          TAG="${MODE_SLUG}-v${APP_VERSION_NAME}-${BUILD_TYPE}"
+          TITLE="${MODE_TITLE} v${APP_VERSION_NAME} (${FULL_VC}) - ${BUILD_TYPE}"
+
+          # Remove any existing draft release with the same tag_name (never touches git tags)
+          EXISTING_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq ".[] | select(.draft == true and .tag_name == \"${TAG}\") | .id")
+          for rid in $EXISTING_IDS; do
+            echo "Deleting previous draft release ID ${rid} (${TAG})"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rid}"
+          done
+
+          RELEASE_ID=$(python3 - "$TAG" "$TITLE" "$BUILD_TYPE" "$APP_VERSION_NAME" "$FULL_VC" "$HIDE_APP" << 'PYEOF'
+          import json, os, subprocess, sys
+          tag, title, bt, ver_name, full_vc, hide_app = sys.argv[1:7]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          mode_title = "ScreenCast" if hide_app == "true" else "exteraGram"
+          notes = (
+              f"Automated {mode_title} build from commit `{sha}`.\n"
+              f"- Version: `{ver_name}` (`versionCode={full_vc}`)\n"
+              f"- Build type: `{bt}` (Full + Lite for `arm64-v8a` and `armeabi-v7a`)\n"
+              f"- Hidden from launcher: `{hide_app}`\n"
+              f"- Actions run: {run_url}\n"
+          )
+          payload = {
+              "tag_name": tag,
+              "name": title,
+              "body": notes,
+              "draft": True,
+              "prerelease": (bt == "debug"),
+          }
+          res = subprocess.run(
+              ["gh", "api", "-X", "POST", f"repos/{repo}/releases", "--input", "-"],
+              input=json.dumps(payload),
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          print(json.loads(res.stdout)["id"])
+          PYEOF
+          )
+          echo "Created draft release ID=${RELEASE_ID} (${TITLE})"
+
+          for asset in release_assets/*.apk; do
+            name="$(basename "$asset")"
+            echo "Uploading ${name}..."
+            curl -sSf --retry 3 -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary @"${asset}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${name}" > /dev/null
+          done
+          echo "Draft release assets uploaded successfully."
