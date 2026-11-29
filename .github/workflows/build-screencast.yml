@@ -1,0 +1,200 @@
+name: Build ScreenCast
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Build type (always builds full + lite for arm64 + armv7; no universal build)
+        type: choice
+        required: true
+        default: release
+        options:
+          - release
+          - debug
+          - both
+      hide_app_from_launcher:
+        description: Hide app from launcher (applies ScreenCast name/icon, QS tile, and recents exclusion)
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free runner disk space for native builds
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk/* || true
+          df -h
+
+      - name: Checkout repository and shallow submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Android SDK, NDK 29, and CMake 4+
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          SDK_LIST=$(sdkmanager --list)
+          PLATFORM_37=$(printf '%s\n' "$SDK_LIST" | awk '/platforms;android-37/ {print $1}' | sort -u | head -n 1)
+          CMAKE_4=$(printf '%s\n' "$SDK_LIST" | awk '/cmake;4\./ {print $1}' | sort -V | tail -n 1)
+          echo "Resolved SDK packages: PLATFORM_37=${PLATFORM_37:-none} CMAKE_4=${CMAKE_4:-none}"
+          PKGS=("platform-tools" "build-tools;36.0.0" "platforms;android-36" "ndk;29.0.14206865")
+          [ -n "$PLATFORM_37" ] && PKGS+=("$PLATFORM_37")
+          [ -n "$CMAKE_4" ] && PKGS+=("$CMAKE_4")
+          sdkmanager "${PKGS[@]}"
+          echo "${ANDROID_HOME}/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Hydrate API keys, signing keystore, and google-services.json
+        env:
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+          MAPS_V2_API: ${{ secrets.MAPS_V2_API }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEY_STORE_PASSWORD: ${{ secrets.SIGNING_KEY_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          python3 - << 'PYEOF'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          required = [
+              "TELEGRAM_APP_ID",
+              "TELEGRAM_APP_HASH",
+              "MAPS_V2_API",
+              "GOOGLE_SERVICES_JSON_BASE64",
+              "SIGNING_KEYSTORE_BASE64",
+              "SIGNING_KEY_STORE_PASSWORD",
+              "SIGNING_KEY_ALIAS",
+              "SIGNING_KEY_PASSWORD",
+          ]
+          missing = [k for k in required if not os.environ.get(k, "").strip()]
+          if missing:
+              raise SystemExit(f"Missing required GitHub Secrets: {', '.join(missing)}")
+
+          def esc(val: str) -> str:
+              return val.replace("\\", "\\\\")
+
+          app_id = os.environ["TELEGRAM_APP_ID"].strip()
+          app_hash = os.environ["TELEGRAM_APP_HASH"].strip().strip('"')
+          maps_api = os.environ["MAPS_V2_API"].strip()
+
+          api_keys_lines = [
+              f"APP_ID = {app_id}",
+              f'APP_HASH = "{app_hash}"',
+              f"MAPS_V2_API = {esc(maps_api)}",
+              f"SIGNING_KEY_STORE_PASSWORD = {esc(os.environ['SIGNING_KEY_STORE_PASSWORD'])}",
+              f"SIGNING_KEY_ALIAS = {esc(os.environ['SIGNING_KEY_ALIAS'])}",
+              f"SIGNING_KEY_PASSWORD = {esc(os.environ['SIGNING_KEY_PASSWORD'])}",
+          ]
+          Path("API_KEYS").write_text("\n".join(api_keys_lines) + "\n", encoding="utf-8")
+
+          keystore_bytes = base64.b64decode(os.environ["SIGNING_KEYSTORE_BASE64"])
+          keystore_path = Path("TMessagesProj/config/exteraGram.jks")
+          keystore_path.parent.mkdir(parents=True, exist_ok=True)
+          keystore_path.write_bytes(keystore_bytes)
+
+          gs_bytes = base64.b64decode(os.environ["GOOGLE_SERVICES_JSON_BASE64"])
+          gs_data = json.loads(gs_bytes.decode("utf-8"))
+          pkg = gs_data["client"][0]["client_info"]["android_client_info"]["package_name"]
+          if pkg != "com.exteragram.messenger":
+              raise SystemExit(f"Unexpected google-services.json package_name: {pkg}")
+          Path("TMessagesProj/google-services.json").write_bytes(gs_bytes)
+          print(f"Hydrated API_KEYS, keystore ({len(keystore_bytes)} bytes), and google-services.json ({pkg})")
+          PYEOF
+
+      - name: Apply ScreenCast overlay when hide_app_from_launcher is enabled
+        run: |
+          python3 .github/screencast/inject.py \
+            --repo-root . \
+            --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
+
+      - name: Build and verify APKs (full + lite for arm64 + armv7)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x gradlew
+          export BUILD_PYTHON="$(command -v python3.11 || command -v python3)"
+          echo "Using BUILD_PYTHON=$BUILD_PYTHON"
+
+          if [ "${{ inputs.build_type }}" = "both" ]; then
+            BUILD_TYPES=("release" "debug")
+          else
+            BUILD_TYPES=("${{ inputs.build_type }}")
+          fi
+
+          mkdir -p dist
+
+          for BT in "${BUILD_TYPES[@]}"; do
+            BT_CAP="$(tr '[:lower:]' '[:upper:]' <<< "${BT:0:1}")${BT:1}"
+            echo "=== Building full + lite (arm64 + armv7) for ${BT} ==="
+            ./gradlew --no-daemon --max-workers=3 --stacktrace \
+              -Dorg.gradle.jvmargs="-Xmx6144M -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8 -XX:+UseParallelGC" \
+              ":TMessagesProj:assembleFullArm64${BT_CAP}" \
+              ":TMessagesProj:assembleFullArmv7${BT_CAP}" \
+              ":TMessagesProj:assembleLiteArm64${BT_CAP}" \
+              ":TMessagesProj:assembleLiteArmv7${BT_CAP}"
+
+            OUT_DIR="dist/${BT}"
+            mkdir -p "$OUT_DIR"
+            VERIFY_ARGS=()
+            while IFS= read -r -d '' apk; do
+              cp "$apk" "$OUT_DIR/"
+              VERIFY_ARGS+=(--apk "$OUT_DIR/$(basename "$apk")")
+            done < <(find TMessagesProj/build/outputs/apk -type f -path "*/${BT}/*.apk" -print0 | sort -z)
+
+            if [ "${#VERIFY_ARGS[@]}" -eq 0 ]; then
+              echo "ERROR: No APKs produced for build type ${BT}"
+              exit 1
+            fi
+
+            python3 .github/screencast/verify_apk.py \
+              "${VERIFY_ARGS[@]}" \
+              --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
+          done
+
+          ls -lh dist/*/*.apk
+
+      - name: Upload release APKs
+        if: ${{ inputs.build_type == 'release' || inputs.build_type == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.hide_app_from_launcher && 'screencast-release-apks' || 'exteragram-release-apks' }}
+          path: dist/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload debug APKs
+        if: ${{ inputs.build_type == 'debug' || inputs.build_type == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.hide_app_from_launcher && 'screencast-debug-apks' || 'exteragram-debug-apks' }}
+          path: dist/debug/*.apk
+          if-no-files-found: error

@@ -1,0 +1,74 @@
+import com.android.build.api.artifact.SingleArtifact
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.TaskAction
+import org.w3c.dom.Element
+import org.w3c.dom.NodeList
+
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+
+abstract class EnforceRecentsExclusionManifestTask extends DefaultTask {
+    private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+    @InputFile
+    abstract RegularFileProperty getMergedManifest()
+
+    @OutputFile
+    abstract RegularFileProperty getUpdatedManifest()
+
+    @TaskAction
+    void transform() {
+        def inputFile = mergedManifest.get().asFile
+        def outputFile = updatedManifest.get().asFile
+
+        def factory = DocumentBuilderFactory.newInstance()
+        factory.setNamespaceAware(true)
+        def document = factory.newDocumentBuilder().parse(inputFile)
+
+        NodeList categories = document.getElementsByTagName("category")
+        for (int i = 0; i < categories.length; i++) {
+            Element cat = (Element) categories.item(i)
+            String name = cat.getAttributeNS(ANDROID_NS, "name")
+            if ("android.intent.category.LAUNCHER".equals(name) ||
+                    "android.intent.category.MULTIWINDOW_LAUNCHER".equals(name)) {
+                throw new GradleException("Found unexpected launcher category in hidden-launcher build: " + name)
+            }
+        }
+
+        NodeList activities = document.getElementsByTagName("activity")
+        if (activities.length == 0) {
+            throw new GradleException("Merged manifest contains no <activity> elements")
+        }
+        for (int i = 0; i < activities.length; i++) {
+            Element activity = (Element) activities.item(i)
+            activity.setAttributeNS(ANDROID_NS, "android:excludeFromRecents", "true")
+            activity.setAttributeNS(ANDROID_NS, "android:autoRemoveFromRecents", "true")
+        }
+
+        outputFile.parentFile.mkdirs()
+        def transformer = TransformerFactory.newInstance().newTransformer()
+        transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+        transformer.setOutputProperty(OutputKeys.INDENT, "yes")
+        transformer.transform(new DOMSource(document), new StreamResult(outputFile))
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def suffix = variant.name.capitalize()
+        def taskProvider = tasks.register("enforceRecentsExclusion${suffix}Manifest", EnforceRecentsExclusionManifestTask)
+        variant.artifacts.use(taskProvider)
+                .wiredWithFiles(
+                        EnforceRecentsExclusionManifestTask::getMergedManifest,
+                        EnforceRecentsExclusionManifestTask::getUpdatedManifest
+                )
+                .toTransform(SingleArtifact.MERGED_MANIFEST)
+    }
+}
