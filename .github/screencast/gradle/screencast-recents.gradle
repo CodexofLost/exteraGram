@@ -66,9 +66,9 @@ androidComponents {
         def taskProvider = tasks.register("enforceRecentsExclusion${suffix}Manifest", EnforceRecentsExclusionManifestTask)
         variant.artifacts.use(taskProvider)
                 .wiredWithFiles(
-                        EnforceRecentsExclusionManifestTask::getMergedManifest,
-                        EnforceRecentsExclusionManifestTask::getUpdatedManifest
+                        { it.mergedManifest },
+                        { it.updatedManifest }
                 )
-                .toTransform(SingleArtifact.MERGED_MANIFEST)
+                .toTransform(SingleArtifact.MERGED_MANIFEST.INSTANCE)
     }
 }
