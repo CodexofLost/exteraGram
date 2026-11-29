@@ -50,21 +50,24 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Set up Android SDK, NDK 29, and CMake 4+
-        uses: android-actions/setup-android@v3
-
       - name: Install required Android SDK components
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          SDK_LIST=$(sdkmanager --list)
+          ANDROID_SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${ANDROID_SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK}" >> "$GITHUB_ENV"
+          SDKMANAGER="${ANDROID_SDK}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          SDK_LIST=$("$SDKMANAGER" --list)
           PLATFORM_37=$(printf '%s\n' "$SDK_LIST" | awk '/platforms;android-37/ {print $1}' | sort -u | head -n 1)
           CMAKE_4=$(printf '%s\n' "$SDK_LIST" | awk '/cmake;4\./ {print $1}' | sort -V | tail -n 1)
           echo "Resolved SDK packages: PLATFORM_37=${PLATFORM_37:-none} CMAKE_4=${CMAKE_4:-none}"
           PKGS=("platform-tools" "build-tools;36.0.0" "platforms;android-36" "ndk;29.0.14206865")
           [ -n "$PLATFORM_37" ] && PKGS+=("$PLATFORM_37")
           [ -n "$CMAKE_4" ] && PKGS+=("$CMAKE_4")
-          sdkmanager "${PKGS[@]}"
-          echo "${ANDROID_HOME}/build-tools/36.0.0" >> "$GITHUB_PATH"
+          "$SDKMANAGER" "${PKGS[@]}"
+          echo "${ANDROID_SDK}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "${ANDROID_SDK}/platform-tools" >> "$GITHUB_PATH"
+          echo "${ANDROID_SDK}/build-tools/36.0.0" >> "$GITHUB_PATH"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
