@@ -173,7 +173,7 @@ jobs:
           java /tmp/HydrateApiKeys.java
           rm -f /tmp/HydrateApiKeys.java
 
-      - name: Apply ScreenCast overlay when hide_app_from_launcher is enabled
+      - name: Apply build overlay (versionCode sync and optional ScreenCast mode)
         run: |
           python3 .github/screencast/inject.py \
             --repo-root . \
@@ -208,6 +208,7 @@ jobs:
 
           python3 .github/screencast/verify_apk.py \
             "${VERIFY_ARGS[@]}" \
+            --repo-root . \
             --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
 
           ls -lh dist/*.apk

@@ -347,6 +347,23 @@ def verify_injection(repo_root: Path) -> None:
         assert f.is_file(), f"Missing injected file: {f}"
 
 
+def patch_upstream_version_code(gradle_path: Path) -> None:
+    if not gradle_path.is_file():
+        raise FileNotFoundError(f"Expected Gradle file missing: {gradle_path}")
+    text = gradle_path.read_text(encoding="utf-8")
+    target = "def abiVersionCode = abiConfig.containsKey(apiFlavorName) ? abiConfig[apiFlavorName][1] : 9"
+    replacement = "def abiVersionCode = 9"
+    if replacement not in text:
+        count = text.count(target)
+        if count != 1:
+            raise RuntimeError(
+                f"Expected exactly 1 abiVersionCode expression in {gradle_path}, found {count}"
+            )
+        text = text.replace(target, replacement, 1)
+        gradle_path.write_text(text, encoding="utf-8")
+    assert replacement in gradle_path.read_text(encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inject ScreenCast overlay into exteraGram.")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -359,12 +376,16 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
+    tproj = repo_root / "TMessagesProj"
+
+    # Always align single-ABI versionCode with upstream universal release (APP_VERSION_CODE * 10 + 9)
+    patch_upstream_version_code(tproj / "build.gradle")
+
     if args.hide_app_from_launcher != "true":
-        print("[inject] hide_app_from_launcher=false -> keeping stock exteraGram sources.")
+        print("[inject] OK (stock): aligned abiVersionCode=9; hide_app_from_launcher=false.")
         return 0
 
     overlay_root = repo_root / ".github" / "screencast"
-    tproj = repo_root / "TMessagesProj"
 
     n_activities, n_share, n_chooser, already_injected = patch_main_manifest(
         tproj / "src" / "main" / "AndroidManifest.xml"
