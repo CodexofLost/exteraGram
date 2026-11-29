@@ -30,6 +30,11 @@ LAUNCHER_CATEGORIES = {
     "android.intent.category.LAUNCHER",
     "android.intent.category.MULTIWINDOW_LAUNCHER",
 }
+SHARE_ACTIONS = {
+    "android.intent.action.SEND",
+    "android.intent.action.SEND_MULTIPLE",
+}
+CHOOSER_META_NAME = "android.service.chooser.chooser_target_service"
 
 TILE_SERVICE_NAME = "com.exteragram.messenger.screencast.ScreenCastTileService"
 INIT_PROVIDER_NAME = "com.exteragram.messenger.screencast.ScreenCastInitProvider"
@@ -67,7 +72,7 @@ def upsert_component(
     return elem
 
 
-def patch_main_manifest(manifest_path: Path) -> tuple[int, bool]:
+def patch_main_manifest(manifest_path: Path) -> tuple[int, int, int, bool]:
     tree = parse_xml(manifest_path)
     root = tree.getroot()
     app = root.find("application")
@@ -77,9 +82,6 @@ def patch_main_manifest(manifest_path: Path) -> tuple[int, bool]:
     already_injected = any(
         s.get(A_NAME) == TILE_SERVICE_NAME for s in app.findall("service")
     )
-
-    app.set(A_ICON, "@mipmap/ic_launcher")
-    app.set(A_ROUND_ICON, "@mipmap/ic_launcher_round")
 
     # Strip any accidental launcher categories if upstream ever adds one to main manifest
     for cat in list(app.iter("category")):
@@ -92,9 +94,27 @@ def patch_main_manifest(manifest_path: Path) -> tuple[int, bool]:
     if not activities:
         raise RuntimeError(f"No <activity> elements found in {manifest_path}")
 
+    removed_share_filters = 0
+    removed_chooser_meta = 0
+
     for activity in activities:
         activity.set(A_EXCLUDE_RECENTS, "true")
         activity.set(A_AUTO_REMOVE_RECENTS, "true")
+
+    for target_tag in ("activity", "activity-alias"):
+        for comp in app.findall(target_tag):
+            for intent_filter in list(comp.findall("intent-filter")):
+                actions = {a.get(A_NAME) for a in intent_filter.findall("action")}
+                if actions & SHARE_ACTIONS:
+                    comp.remove(intent_filter)
+                    removed_share_filters += 1
+            for meta in list(comp.findall("meta-data")):
+                if meta.get(A_NAME) == CHOOSER_META_NAME:
+                    comp.remove(meta)
+                    removed_chooser_meta += 1
+
+    if not already_injected and removed_share_filters == 0:
+        raise RuntimeError(f"Expected SEND/SEND_MULTIPLE filters to strip in {manifest_path}")
 
     tile_service = upsert_component(
         app,
@@ -125,7 +145,7 @@ def patch_main_manifest(manifest_path: Path) -> tuple[int, bool]:
     )
 
     write_xml(tree, manifest_path)
-    return len(activities), already_injected
+    return len(activities), removed_share_filters, removed_chooser_meta, already_injected
 
 
 def patch_appicons_manifest(manifest_path: Path, already_injected: bool) -> int:
@@ -141,6 +161,7 @@ def patch_appicons_manifest(manifest_path: Path, already_injected: bool) -> int:
 
     stripped_categories = 0
     for alias in aliases:
+        alias.set(A_EXPORTED, "false")
         for intent_filter in list(alias.findall("intent-filter")):
             for cat in list(intent_filter.findall("category")):
                 if cat.get(A_NAME) in LAUNCHER_CATEGORIES:
@@ -155,6 +176,20 @@ def patch_appicons_manifest(manifest_path: Path, already_injected: bool) -> int:
 
     write_xml(tree, manifest_path)
     return stripped_categories
+
+
+def patch_shortcuts_xml(shortcuts_path: Path) -> int:
+    if not shortcuts_path.is_file():
+        return 0
+    tree = parse_xml(shortcuts_path)
+    root = tree.getroot()
+    removed = 0
+    for share_target in list(root.findall("share-target")):
+        root.remove(share_target)
+        removed += 1
+    if removed > 0:
+        write_xml(tree, shortcuts_path)
+    return removed
 
 
 def replace_string_entries(xml_path: Path, keys: set[str], value: str) -> int:
@@ -241,8 +276,11 @@ def verify_injection(repo_root: Path) -> None:
     main_tree = parse_xml(tproj / "src" / "main" / "AndroidManifest.xml")
     app = main_tree.getroot().find("application")
     assert app is not None
-    assert app.get(A_ICON) == "@mipmap/ic_launcher", "Missing @mipmap/ic_launcher"
-    assert app.get(A_ROUND_ICON) == "@mipmap/ic_launcher_round", "Missing @mipmap/ic_launcher_round"
+
+    rel_app = parse_xml(tproj / "config" / "release" / "AndroidManifest.xml").getroot().find("application")
+    dbg_app = parse_xml(tproj / "config" / "debug" / "AndroidManifest.xml").getroot().find("application")
+    assert rel_app is not None and rel_app.get(A_ICON) == "@mipmap/ic_launcher"
+    assert dbg_app is not None and dbg_app.get(A_ICON) == "@mipmap/ic_launcher_beta"
 
     for activity in app.findall("activity"):
         assert activity.get(A_EXCLUDE_RECENTS) == "true", f"excludeFromRecents missing on {activity.get(A_NAME)}"
@@ -263,6 +301,26 @@ def verify_injection(repo_root: Path) -> None:
             assert cat.get(A_NAME) not in LAUNCHER_CATEGORIES, (
                 f"Launcher category survived in {manifest_name}: {cat.get(A_NAME)}"
             )
+        for act in m_tree.getroot().iter("action"):
+            assert act.get(A_NAME) not in SHARE_ACTIONS, (
+                f"Share action survived in {manifest_name}: {act.get(A_NAME)}"
+            )
+        for meta in m_tree.getroot().iter("meta-data"):
+            assert meta.get(A_NAME) != CHOOSER_META_NAME, (
+                f"Chooser meta-data survived in {manifest_name}"
+            )
+
+    appicons_tree = parse_xml(tproj / "src" / "main" / "AndroidManifest-appicons.xml")
+    for alias in appicons_tree.getroot().findall("./application/activity-alias"):
+        assert alias.get(A_EXPORTED) == "false", (
+            f"Icon alias still exported: {alias.get(A_NAME)}"
+        )
+
+    shortcuts_path = tproj / "src" / "main" / "res" / "xml" / "shortcuts.xml"
+    if shortcuts_path.is_file():
+        assert not parse_xml(shortcuts_path).getroot().findall("share-target"), (
+            "share-target survived in shortcuts.xml"
+        )
 
     extera_root = parse_xml(tproj / "src" / "main" / "res" / "values" / "extera.xml").getroot()
     extera_map = {e.get("name"): e.text for e in extera_root.findall("string")}
@@ -308,9 +366,14 @@ def main() -> int:
     overlay_root = repo_root / ".github" / "screencast"
     tproj = repo_root / "TMessagesProj"
 
-    n_activities, already_injected = patch_main_manifest(tproj / "src" / "main" / "AndroidManifest.xml")
+    n_activities, n_share, n_chooser, already_injected = patch_main_manifest(
+        tproj / "src" / "main" / "AndroidManifest.xml"
+    )
     n_stripped = patch_appicons_manifest(
         tproj / "src" / "main" / "AndroidManifest-appicons.xml", already_injected
+    )
+    n_share_targets = patch_shortcuts_xml(
+        tproj / "src" / "main" / "res" / "xml" / "shortcuts.xml"
     )
     extera_hits, strings_hits = patch_strings_and_colors(tproj / "src" / "main" / "res")
 
@@ -341,6 +404,7 @@ def main() -> int:
     verify_injection(repo_root)
     print(
         f"[inject] OK: activities={n_activities}, stripped_launcher_cats={n_stripped}, "
+        f"share_filters={n_share}, chooser_meta={n_chooser}, share_targets={n_share_targets}, "
         f"exteraAppName={extera_hits}, AppName/Beta={strings_hits}, "
         f"drawables={copied_drawables}, appicons={copied_icons}, java={copied_java}"
     )

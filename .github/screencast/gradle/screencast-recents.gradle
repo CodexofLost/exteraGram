@@ -52,6 +52,38 @@ abstract class EnforceRecentsExclusionManifestTask extends DefaultTask {
             activity.setAttributeNS(ANDROID_NS, "android:autoRemoveFromRecents", "true")
         }
 
+        // Disable and unexport merged direct-share ChooserTargetService components (e.g. androidx.sharetarget)
+        NodeList services = document.getElementsByTagName("service")
+        for (int i = 0; i < services.length; i++) {
+            Element svc = (Element) services.item(i)
+            String svcName = svc.getAttributeNS(ANDROID_NS, "name")
+            if (svcName != null && svcName.contains("ChooserTargetService")) {
+                svc.setAttributeNS(ANDROID_NS, "android:exported", "false")
+                svc.setAttributeNS(ANDROID_NS, "android:enabled", "false")
+            }
+        }
+
+        // Strip any remaining chooser_target_service meta-data and verify zero SEND share actions
+        NodeList metaList = document.getElementsByTagName("meta-data")
+        List<Element> toRemove = []
+        for (int i = 0; i < metaList.length; i++) {
+            Element meta = (Element) metaList.item(i)
+            if ("android.service.chooser.chooser_target_service".equals(meta.getAttributeNS(ANDROID_NS, "name"))) {
+                toRemove.add(meta)
+            }
+        }
+        toRemove.each { it.getParentNode()?.removeChild(it) }
+
+        NodeList actions = document.getElementsByTagName("action")
+        for (int i = 0; i < actions.length; i++) {
+            Element action = (Element) actions.item(i)
+            String actionName = action.getAttributeNS(ANDROID_NS, "name")
+            if ("android.intent.action.SEND".equals(actionName) ||
+                    "android.intent.action.SEND_MULTIPLE".equals(actionName)) {
+                throw new GradleException("Found unexpected share action in hidden-launcher build: " + actionName)
+            }
+        }
+
         outputFile.parentFile.mkdirs()
         def transformer = TransformerFactory.newInstance().newTransformer()
         transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")

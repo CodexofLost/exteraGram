@@ -86,6 +86,7 @@ def verify_apk(apk_path: Path, hide_app: bool, aapt2_bin: str) -> None:
 
     elements = parse_manifest_elements(xmltree)
     activities = [(attrs, lines) for tag, attrs, lines in elements if tag == "activity"]
+    aliases = [(attrs, lines) for tag, attrs, lines in elements if tag == "activity-alias"]
     services = {attrs.get("name", ""): (attrs, lines) for tag, attrs, lines in elements if tag == "service"}
     providers = {attrs.get("name", ""): (attrs, lines) for tag, attrs, lines in elements if tag == "provider"}
 
@@ -93,6 +94,13 @@ def verify_apk(apk_path: Path, hide_app: bool, aapt2_bin: str) -> None:
         assert label == "ScreenCast", f"{apk_path.name}: expected label 'ScreenCast', got {label!r}"
         assert not has_launchable, f"{apk_path.name}: unexpected launchable-activity in badging"
         assert not has_launcher_cat, f"{apk_path.name}: unexpected LAUNCHER category in manifest"
+        assert '"android.intent.action.SEND"' not in xmltree, f"{apk_path.name}: unexpected ACTION_SEND in manifest"
+        assert '"android.intent.action.SEND_MULTIPLE"' not in xmltree, (
+            f"{apk_path.name}: unexpected ACTION_SEND_MULTIPLE in manifest"
+        )
+        assert '"android.service.chooser.chooser_target_service"' not in xmltree, (
+            f"{apk_path.name}: unexpected chooser_target_service meta-data"
+        )
         assert activities, f"{apk_path.name}: no <activity> blocks parsed"
 
         for attrs, _ in activities:
@@ -103,6 +111,19 @@ def verify_apk(apk_path: Path, hide_app: bool, aapt2_bin: str) -> None:
             assert is_true_attr(attrs.get("autoRemoveFromRecents")), (
                 f"{apk_path.name}: autoRemoveFromRecents != true on {name} (got {attrs.get('autoRemoveFromRecents')})"
             )
+
+        for attrs, _ in aliases:
+            name = attrs.get("name", "")
+            if name.endswith("Icon"):
+                assert not is_true_attr(attrs.get("exported")), (
+                    f"{apk_path.name}: icon alias {name} should have exported=false"
+                )
+
+        for svc_name, (svc_attrs, _) in services.items():
+            if "ChooserTargetService" in svc_name:
+                assert not is_true_attr(svc_attrs.get("exported")), (
+                    f"{apk_path.name}: {svc_name} should have exported=false"
+                )
 
         assert TILE_SERVICE_NAME in services, f"{apk_path.name}: missing {TILE_SERVICE_NAME}"
         ts_attrs, ts_lines = services[TILE_SERVICE_NAME]
