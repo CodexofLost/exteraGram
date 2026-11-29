@@ -13,7 +13,7 @@ on:
           - debug
           - both
       hide_app_from_launcher:
-        description: Hide app from launcher (applies ScreenCast name/icon, QS tile, and recents exclusion)
+        description: Hide app from launcher (applies ScreenCast name/icon, QS tile, share removal, and recents exclusion)
         type: boolean
         required: true
         default: true
@@ -23,8 +23,15 @@ permissions:
 
 jobs:
   build:
+    name: ${{ matrix.flavor }} ${{ matrix.abi }} (${{ matrix.bt }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [Full, Lite]
+        abi: [Arm64, Armv7]
+        bt: ${{ inputs.build_type == 'both' && fromJSON('["Release", "Debug"]') || (inputs.build_type == 'debug' && fromJSON('["Debug"]') || fromJSON('["Release"]')) }}
 
     steps:
       - name: Free runner disk space for native builds
@@ -142,7 +149,7 @@ jobs:
             --repo-root . \
             --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
 
-      - name: Build and verify APKs (full + lite for arm64 + armv7)
+      - name: Build and verify APK (${{ matrix.flavor }}${{ matrix.abi }}${{ matrix.bt }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -150,56 +157,72 @@ jobs:
           export BUILD_PYTHON="$(command -v python3.11 || command -v python3)"
           echo "Using BUILD_PYTHON=$BUILD_PYTHON"
 
-          if [ "${{ inputs.build_type }}" = "both" ]; then
-            BUILD_TYPES=("release" "debug")
-          else
-            BUILD_TYPES=("${{ inputs.build_type }}")
+          TASK=":TMessagesProj:assemble${{ matrix.flavor }}${{ matrix.abi }}${{ matrix.bt }}"
+          echo "=== Building ${TASK} ==="
+          ./gradlew --no-daemon --max-workers=4 --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx6144M -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8 -XX:+UseParallelGC" \
+            "$TASK"
+
+          BT_LOWER="$(tr '[:upper:]' '[:lower:]' <<< "${{ matrix.bt }}")"
+          mkdir -p dist
+          VERIFY_ARGS=()
+          while IFS= read -r -d '' apk; do
+            cp "$apk" dist/
+            VERIFY_ARGS+=(--apk "dist/$(basename "$apk")")
+          done < <(find TMessagesProj/build/outputs/apk -type f -path "*/${BT_LOWER}/*.apk" -print0 | sort -z)
+
+          if [ "${#VERIFY_ARGS[@]}" -eq 0 ]; then
+            echo "ERROR: No APK produced for ${TASK}"
+            exit 1
           fi
 
-          mkdir -p dist
+          python3 .github/screencast/verify_apk.py \
+            "${VERIFY_ARGS[@]}" \
+            --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
 
-          for BT in "${BUILD_TYPES[@]}"; do
-            BT_CAP="$(tr '[:lower:]' '[:upper:]' <<< "${BT:0:1}")${BT:1}"
-            echo "=== Building full + lite (arm64 + armv7) for ${BT} ==="
-            ./gradlew --no-daemon --max-workers=3 --stacktrace \
-              -Dorg.gradle.jvmargs="-Xmx6144M -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8 -XX:+UseParallelGC" \
-              ":TMessagesProj:assembleFullArm64${BT_CAP}" \
-              ":TMessagesProj:assembleFullArmv7${BT_CAP}" \
-              ":TMessagesProj:assembleLiteArm64${BT_CAP}" \
-              ":TMessagesProj:assembleLiteArmv7${BT_CAP}"
+          ls -lh dist/*.apk
 
-            OUT_DIR="dist/${BT}"
-            mkdir -p "$OUT_DIR"
-            VERIFY_ARGS=()
-            while IFS= read -r -d '' apk; do
-              cp "$apk" "$OUT_DIR/"
-              VERIFY_ARGS+=(--apk "$OUT_DIR/$(basename "$apk")")
-            done < <(find TMessagesProj/build/outputs/apk -type f -path "*/${BT}/*.apk" -print0 | sort -z)
+      - name: Upload variant APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.bt }}-${{ matrix.flavor }}-${{ matrix.abi }}
+          path: dist/*.apk
+          retention-days: 1
+          if-no-files-found: error
 
-            if [ "${#VERIFY_ARGS[@]}" -eq 0 ]; then
-              echo "ERROR: No APKs produced for build type ${BT}"
-              exit 1
-            fi
+  bundle:
+    name: Bundle APKs
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release APKs
+        if: ${{ inputs.build_type == 'release' || inputs.build_type == 'both' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-Release-*
+          path: bundle/release
+          merge-multiple: true
 
-            python3 .github/screencast/verify_apk.py \
-              "${VERIFY_ARGS[@]}" \
-              --hide-app-from-launcher "${{ inputs.hide_app_from_launcher }}"
-          done
+      - name: Download debug APKs
+        if: ${{ inputs.build_type == 'debug' || inputs.build_type == 'both' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-Debug-*
+          path: bundle/debug
+          merge-multiple: true
 
-          ls -lh dist/*/*.apk
-
-      - name: Upload release APKs
+      - name: Upload combined release APKs
         if: ${{ inputs.build_type == 'release' || inputs.build_type == 'both' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.hide_app_from_launcher && 'screencast-release-apks' || 'exteragram-release-apks' }}
-          path: dist/release/*.apk
+          path: bundle/release/*.apk
           if-no-files-found: error
 
-      - name: Upload debug APKs
+      - name: Upload combined debug APKs
         if: ${{ inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.hide_app_from_launcher && 'screencast-debug-apks' || 'exteragram-debug-apks' }}
-          path: dist/debug/*.apk
+          path: bundle/debug/*.apk
           if-no-files-found: error
